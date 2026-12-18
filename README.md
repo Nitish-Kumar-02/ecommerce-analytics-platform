@@ -13,3 +13,7 @@ End-to-end data analytics dashboard built with Python, Pandas, Scikit-Learn, Plo
 pip install -r requirements.txt
 python generate_data.py
 streamlit run app/streamlit_app.py
+
+** For local hosting **
+cd C:\Users\aarav\Downloads\ecommerce-analytics-platform
+streamlit run app\streamlit_app.py
