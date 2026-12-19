@@ -166,6 +166,10 @@ if "history" not in st.session_state:
     st.session_state.history = []
 if "premium" not in st.session_state:
     st.session_state.premium = False
+if "study_answers" not in st.session_state:
+    st.session_state.study_answers = {}
+if "study_submitted" not in st.session_state:
+    st.session_state.study_submitted = False
 
 def consume_credit(cost=1):
     if st.session_state.premium:
@@ -175,9 +179,8 @@ def consume_credit(cost=1):
         return True
     return False
 
-# ====================== SAFE SECRET ACCESS (FIX FOR CRASH) ======================
+# ====================== SAFE SECRET ACCESS ======================
 def get_secret(key):
-    """Safely read Streamlit secrets without crashing if secrets.toml is missing."""
     try:
         return st.secrets.get(key)
     except Exception:
@@ -263,7 +266,7 @@ class VectorSearchEngine:
         top_idx = np.argsort(sims)[::-1][:top_k]
         return [(self.docs[i], round(float(sims[i]), 3)) for i in top_idx if sims[i] > 0]
 
-# ====================== OPTIONAL LLM (Safe secrets version) ======================
+# ====================== OPTIONAL LLM ======================
 def call_llm(prompt):
     key = get_secret("GEMINI_API_KEY") or get_secret("OPENAI_API_KEY")
     if key:
@@ -275,7 +278,7 @@ def call_llm(prompt):
             return resp.text
         except Exception:
             pass
-    return None  # caller handles fallback
+    return None
 
 # ====================== SIDEBAR ======================
 st.sidebar.title("🔧 Navigation")
@@ -377,44 +380,113 @@ elif page == "Resume Analyzer":
 
 elif page == "Study Guide Generator":
     st.markdown('<div class="section-title">📚 Study Guide Generator</div>', unsafe_allow_html=True)
-    st.info("Enter any topic and get a structured study guide with outline, key concepts, and quiz questions.")
+    st.info("Enter any topic and get a structured study guide with varied question types and editable answer fields.")
 
     topic = st.text_input("Topic", placeholder="e.g. Machine Learning, World War II, Organic Chemistry")
     depth = st.selectbox("Depth", ["Beginner", "Intermediate", "Advanced"])
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        generate_btn = st.button("🎓 Generate Study Guide", use_container_width=True)
+    with col2:
+        show_answers = st.checkbox("Show Sample Answers", value=False)
 
-    if st.button("🎓 Generate Study Guide", use_container_width=True):
+    # Reset submitted state when a new guide is generated
+    if generate_btn:
+        st.session_state.study_submitted = False
+        st.session_state.study_answers = {}
+
         if not consume_credit():
             st.error("❌ Out of credits.")
         elif not topic:
             st.warning("Please enter a topic.")
         else:
-            ai_output = call_llm(f"Create a {depth} level study guide for: {topic}. Include outline, key concepts, and 5 quiz questions with answers.")
+            ai_output = call_llm(f"Create a {depth} level study guide for: {topic}. Include outline, key concepts, and 5 varied quiz questions with answers.")
 
             if ai_output:
                 st.markdown("### 🤖 AI-Generated Guide")
                 st.write(ai_output)
             else:
+                # ✅ Offline fallback with varied questions + editable answers
                 st.markdown("### 📋 Generated Study Guide (Offline Mode)")
                 st.write(f"**Topic:** {topic}")
                 st.write(f"**Level:** {depth}")
-                st.markdown("**Suggested Outline:**")
-                st.write("1. Introduction & Core Concepts")
-                st.write("2. Historical Context / Background")
-                st.write("3. Key Theories & Frameworks")
-                st.write("4. Practical Applications")
-                st.write("5. Common Pitfalls & Best Practices")
-                st.write("6. Summary & Next Steps")
-                st.markdown("**Quiz Questions:**")
-                for i in range(1, 6):
-                    st.write(f"Q{i}. Explain one core concept of {topic} in your own words.")
-                    st.write(f"   Answer: ___________________________")
 
-            st.session_state.history.append({
-                "Time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "Tool": "Study Guide",
-                "Score": "-",
-                "Details": topic
-            })
+                st.markdown("**Suggested Outline:**")
+                outline_items = [
+                    f"1. Introduction to {topic} & Core Definition",
+                    f"2. Historical Evolution of {topic}",
+                    f"3. Fundamental Principles & Key Concepts",
+                    f"4. Real-World Applications of {topic}",
+                    f"5. Advanced Techniques in {topic}",
+                    f"6. Common Challenges & Solutions",
+                    f"7. Summary & Further Learning Path"
+                ]
+                for item in outline_items:
+                    st.write(item)
+
+                st.markdown("**Key Concepts to Master:**")
+                concepts = [
+                    f"Basic terminology of {topic}",
+                    f"Core theories behind {topic}",
+                    f"How {topic} is applied in industry",
+                    f"Tools and technologies related to {topic}",
+                    f"Best practices in {topic}"
+                ]
+                for c in concepts:
+                    st.write(f"• {c}")
+
+                st.markdown("**📝 Quiz (Edit your answers below):**")
+                questions = [
+                    (f"Define {topic} in your own words. What is its primary purpose?", f"{topic} is primarily used for solving problems in..."),
+                    (f"Explain two key concepts of {topic} and how they relate to each other.", f"In {topic}, concept A and concept B are related because..."),
+                    (f"Describe a real-world example where {topic} is applied successfully.", f"A notable application of {topic} is seen in..."),
+                    (f"What are the main challenges or limitations of {topic}?", f"Key challenges in {topic} include..."),
+                    (f"If you were to teach {topic} to a beginner, what would you emphasize first?", f"I would start by explaining the basics of {topic}...")
+                ]
+
+                for i, (q, sample) in enumerate(questions, 1):
+                    st.markdown(f"**Q{i}.** {q}")
+                    user_answer = st.text_area(
+                        "Your Answer",
+                        value=st.session_state.study_answers.get(f"study_q_{i}", ""),
+                        height=100,
+                        key=f"study_q_{i}",
+                        placeholder="Type your answer here..."
+                    )
+                    st.session_state.study_answers[f"study_q_{i}"] = user_answer
+
+                    if show_answers:
+                        st.info(f"💡 Sample Answer: {sample}")
+                    st.markdown("---")
+
+                # ✅ SUBMIT BUTTON ADDED HERE
+                st.markdown("### ✅ Submit Your Answers")
+                submit_col1, submit_col2 = st.columns([1, 3])
+                with submit_col1:
+                    submit_btn = st.button("📤 Submit Answers", use_container_width=True, type="primary")
+                with submit_col2:
+                    if st.session_state.study_submitted:
+                        st.success("✅ Answers submitted successfully!")
+
+                if submit_btn:
+                    # Collect all answers
+                    all_answers = {}
+                    for i in range(1, 6):
+                        all_answers[f"Q{i}"] = st.session_state.study_answers.get(f"study_q_{i}", "")
+                    
+                    # Save to session
+                    st.session_state.study_answers = all_answers
+                    st.session_state.study_submitted = True
+                    
+                    # Record in history
+                    st.session_state.history.append({
+                        "Time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        "Tool": "Study Guide Generator",
+                        "Score": "Submitted",
+                        "Details": f"{topic} ({depth})"
+                    })
+                    
+                    st.rerun()
 
 elif page == "Document Q&A (Vector Search)":
     st.markdown('<div class="section-title">🔍 Document Q&A with Vector Search</div>', unsafe_allow_html=True)
@@ -460,7 +532,7 @@ elif page == "Usage & Rate Limit":
     col1, col2 = st.columns(2)
     with col1:
         st.markdown(f'<div class="kpi-card"><div class="kpi-val">{st.session_state.credits}</div><div class="kpi-lab">Credits Remaining</div></div>', unsafe_allow_html=True)
-    with col2:
+    with c2:
         st.markdown(f'<div class="kpi-card"><div class="kpi-val">{"∞" if st.session_state.premium else 10}</div><div class="kpi-lab">Monthly Limit</div></div>', unsafe_allow_html=True)
 
     if not st.session_state.premium:
