@@ -2,12 +2,29 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.express as px
-from datetime import datetime, timedelta
+import re
+import io
+from datetime import datetime
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+# Optional file parsers (graceful fallback if missing)
+try:
+    import PyPDF2
+    HAS_PDF = True
+except Exception:
+    HAS_PDF = False
+
+try:
+    import docx
+    HAS_DOCX = True
+except Exception:
+    HAS_DOCX = False
 
 # ====================== PAGE CONFIG ======================
 st.set_page_config(
-    page_title="E-Commerce Sales Intelligence Platform",
-    page_icon="📊",
+    page_title="NexusAI — Resume Analyzer & Study Guide",
+    page_icon="🧠",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -20,7 +37,7 @@ st.markdown(
     .block-container { background-color: #ffffff; color: #000000; padding: 2rem 1rem; }
     h1, h2, h3, h4, h5, h6 { color: #000000 !important; font-weight: 700; }
     p, span, div, label, .stMarkdown, .stCaption { color: #000000 !important; }
-    .stMetric label, .stMetricValue { color: #000000 !important; }
+    .stMetric label, .stMetricValue, .stMetricDelta { color: #000000 !important; }
 
     .banner {
         background-color: #ffffff;
@@ -111,6 +128,21 @@ st.markdown(
         margin-top: 2rem;
         font-weight: 600;
     }
+
+    .stSuccess, .stInfo, .stWarning, .stError {
+        color: #000000 !important;
+    }
+
+    .credit-badge {
+        background: #fee2e2;
+        border: 1px solid #fca5a5;
+        color: #991b1b;
+        padding: 0.4rem 0.8rem;
+        border-radius: 6px;
+        font-weight: 700;
+        display: inline-block;
+        margin-bottom: 1rem;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -120,179 +152,336 @@ st.markdown(
 st.markdown(
     """
     <div class="banner">
-        <h1>📊 E-Commerce Sales Intelligence Platform</h1>
-        <p>Self-contained data analytics app — works locally and on Streamlit Cloud</p>
+        <h1>🧠 NexusAI — Resume Analyzer & Study Guide</h1>
+        <p>AI-powered career tools with vector search, ATS scoring, and usage-based rate limiting</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-# ====================== GENERATE DATA INTERNALLY (NO CSV NEEDED) ======================
-@st.cache_data
-def load_data():
-    np.random.seed(42)
-    n_rows = 1000
-    categories = ["Electronics", "Clothing", "Home & Kitchen", "Sports", "Books"]
-    products = {
-        "Electronics": ["Smartphone", "Laptop", "Headphones", "Smartwatch", "Tablet"],
-        "Clothing": ["T-Shirt", "Jeans", "Jacket", "Sneakers", "Dress"],
-        "Home & Kitchen": ["Blender", "Cookware Set", "Lamp", "Pillow", "Towel"],
-        "Sports": ["Yoga Mat", "Dumbbells", "Treadmill", "Basketball", "Tennis Racket"],
-        "Books": ["Novel", "Textbook", "Cookbook", "Biography", "Magazine"],
-    }
-    rows = []
-    for i in range(n_rows):
-        cat = np.random.choice(categories)
-        prod = np.random.choice(products[cat])
-        qty = int(np.random.randint(1, 5))
-        price = round(float(np.random.uniform(10, 500)), 2)
-        random_date = datetime.now() - timedelta(days=int(np.random.randint(0, 365)))
-        rows.append(
-            {
-                "Order_ID": f"ORD-{i+1:05d}",
-                "Date": random_date,
-                "Customer_ID": f"CUST-{int(np.random.randint(1000, 9999))}",
-                "Category": cat,
-                "Product": prod,
-                "Quantity": qty,
-                "Unit_Price": price,
-                "Total_Amount": round(qty * price, 2),
-                "Payment_Method": np.random.choice(["Credit Card", "PayPal", "UPI", "Cash on Delivery"]),
-                "Status": np.random.choice(["Delivered", "Processing", "Shipped", "Cancelled"], p=[0.70, 0.15, 0.10, 0.05]),
-                "Rating": int(np.random.randint(1, 6)),
-            }
-        )
-    return pd.DataFrame(rows)
+# ====================== SESSION STATE ======================
+if "credits" not in st.session_state:
+    st.session_state.credits = 10
+if "history" not in st.session_state:
+    st.session_state.history = []
+if "premium" not in st.session_state:
+    st.session_state.premium = False
 
-df = load_data()
+def consume_credit(cost=1):
+    if st.session_state.premium:
+        return True
+    if st.session_state.credits >= cost:
+        st.session_state.credits -= cost
+        return True
+    return False
+
+# ====================== SAFE SECRET ACCESS (FIX FOR CRASH) ======================
+def get_secret(key):
+    """Safely read Streamlit secrets without crashing if secrets.toml is missing."""
+    try:
+        return st.secrets.get(key)
+    except Exception:
+        return None
+
+# ====================== UTILITY FUNCTIONS ======================
+def extract_text_from_file(uploaded_file):
+    if uploaded_file is None:
+        return ""
+    name = uploaded_file.name.lower()
+    try:
+        if name.endswith(".pdf") and HAS_PDF:
+            import PyPDF2
+            reader = PyPDF2.PdfReader(uploaded_file)
+            return "\n".join(page.extract_text() or "" for page in reader.pages)
+        elif name.endswith(".docx") and HAS_DOCX:
+            import docx
+            d = docx.Document(uploaded_file)
+            return "\n".join(p.text for p in d.paragraphs)
+        elif name.endswith(".txt") or name.endswith(".md"):
+            return uploaded_file.read().decode("utf-8", errors="ignore")
+        else:
+            return uploaded_file.read().decode("utf-8", errors="ignore")
+    except Exception as e:
+        st.warning(f"Could not parse file: {e}")
+        return ""
+
+def clean_text(text):
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+def extract_keywords(text, top_n=15):
+    if not text or len(text.split()) < 5:
+        return []
+    vec = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), max_features=50)
+    try:
+        tfidf = vec.fit_transform([text])
+        scores = zip(vec.get_feature_names_out(), tfidf.toarray()[0])
+        ranked = sorted(scores, key=lambda x: x[1], reverse=True)
+        return [kw for kw, score in ranked if score > 0][:top_n]
+    except Exception:
+        return []
+
+def calculate_ats_score(resume_text, jd_text):
+    if not resume_text or not jd_text:
+        return 0, [], []
+    resume_kw = set(k.lower() for k in extract_keywords(resume_text, 50))
+    jd_kw = set(k.lower() for k in extract_keywords(jd_text, 50))
+    if not jd_kw:
+        return 0, [], []
+    overlap = resume_kw & jd_kw
+    missing = jd_kw - resume_kw
+    match_pct = len(overlap) / len(jd_kw) * 100
+
+    score = min(100, int(match_pct * 0.6))
+    if 300 <= len(resume_text.split()) <= 800:
+        score += 10
+    if re.search(r"[\w\.-]+@[\w\.-]+", resume_text):
+        score += 10
+    verbs = ["led", "managed", "created", "developed", "increased", "reduced", "built", "designed"]
+    if any(v in resume_text.lower() for v in verbs):
+        score += 10
+    return min(100, score), sorted(list(missing))[:10], sorted(list(overlap))[:10]
+
+class VectorSearchEngine:
+    def __init__(self):
+        self.vectorizer = TfidfVectorizer(stop_words="english")
+        self.matrix = None
+        self.docs = []
+
+    def fit(self, documents):
+        self.docs = [clean_text(d) for d in documents if d.strip()]
+        if not self.docs:
+            self.matrix = None
+            return
+        self.matrix = self.vectorizer.fit_transform(self.docs)
+
+    def search(self, query, top_k=3):
+        if self.matrix is None or not query.strip():
+            return []
+        q_vec = self.vectorizer.transform([clean_text(query)])
+        sims = cosine_similarity(q_vec, self.matrix)[0]
+        top_idx = np.argsort(sims)[::-1][:top_k]
+        return [(self.docs[i], round(float(sims[i]), 3)) for i in top_idx if sims[i] > 0]
+
+# ====================== OPTIONAL LLM (Safe secrets version) ======================
+def call_llm(prompt):
+    key = get_secret("GEMINI_API_KEY") or get_secret("OPENAI_API_KEY")
+    if key:
+        try:
+            import google.generativeai as genai
+            genai.configure(api_key=key)
+            model = genai.GenerativeModel("gemini-1.5-flash")
+            resp = model.generate_content(prompt)
+            return resp.text
+        except Exception:
+            pass
+    return None  # caller handles fallback
 
 # ====================== SIDEBAR ======================
 st.sidebar.title("🔧 Navigation")
-page = st.sidebar.radio("Go to", ["Dashboard", "Editable Data", "Analytics"])
+page = st.sidebar.radio(
+    "Go to",
+    ["Dashboard", "Resume Analyzer", "Study Guide Generator", "Document Q&A (Vector Search)", "Usage & Rate Limit"],
+)
+st.sidebar.markdown("---")
+st.sidebar.markdown("**Plan:** " + ("💎 Premium" if st.session_state.premium else "🆓 Free Tier"))
+st.sidebar.markdown(f'<div class="credit-badge">Credits Remaining: {st.session_state.credits}</div>', unsafe_allow_html=True)
 st.sidebar.markdown("---")
 st.sidebar.markdown("**Built by:** Nitish Kumar")
 st.sidebar.markdown("**Email:** heyitsnitish001@gmail.com")
 
-# ====================== KPI CARDS ======================
-total_revenue = df["Total_Amount"].sum()
-total_orders = len(df)
-total_customers = df["Customer_ID"].nunique()
-avg_order_value = total_revenue / total_orders if total_orders > 0 else 0
-
-c1, c2, c3, c4 = st.columns(4)
+# ====================== KPIs ======================
+c1, c2, c3 = st.columns(3)
 with c1:
-    st.markdown(f'<div class="kpi-card"><div class="kpi-val">₹{total_revenue:,.0f}</div><div class="kpi-lab">Total Revenue</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="kpi-card"><div class="kpi-val">{len(st.session_state.history)}</div><div class="kpi-lab">Analyses This Session</div></div>', unsafe_allow_html=True)
 with c2:
-    st.markdown(f'<div class="kpi-card"><div class="kpi-val">{total_orders:,}</div><div class="kpi-lab">Total Orders</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="kpi-card"><div class="kpi-val">{st.session_state.credits}</div><div class="kpi-lab">Credits Left</div></div>', unsafe_allow_html=True)
 with c3:
-    st.markdown(f'<div class="kpi-card"><div class="kpi-val">{total_customers:,}</div><div class="kpi-lab">Unique Customers</div></div>', unsafe_allow_html=True)
-with c4:
-    st.markdown(f'<div class="kpi-card"><div class="kpi-val">₹{avg_order_value:,.2f}</div><div class="kpi-lab">Avg Order Value</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="kpi-card"><div class="kpi-val">{"∞" if st.session_state.premium else 10}</div><div class="kpi-lab">Monthly Limit</div></div>', unsafe_allow_html=True)
 
 # ====================== PAGES ======================
 if page == "Dashboard":
-    st.markdown('<div class="section-title">📈 Monthly Revenue Trend</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">📊 NexusAI Overview</div>', unsafe_allow_html=True)
+    st.info("Welcome to NexusAI. Choose a tool from the sidebar to analyze resumes, generate study guides, or query your documents using vector search.")
 
-    df_plot = df.copy()
-    df_plot["Date"] = pd.to_datetime(df_plot["Date"])
-    monthly = (
-        df_plot.groupby(df_plot["Date"].dt.to_period("M"))["Total_Amount"]
-        .sum()
-        .reset_index()
-    )
-    monthly["Date"] = monthly["Date"].astype(str)
+    if st.session_state.history:
+        st.markdown("### 🕒 Recent Activity")
+        hist_df = pd.DataFrame(st.session_state.history)
+        st.dataframe(hist_df, use_container_width=True, hide_index=True)
+    else:
+        st.write("No activity yet. Start with the Resume Analyzer or Study Guide Generator.")
 
-    fig_line = px.line(monthly, x="Date", y="Total_Amount", title="Monthly Revenue Trend", markers=True)
-    fig_line.update_traces(line_color="#2563eb", line_width=3)
-    fig_line.update_layout(template="plotly_white", font_color="#000000", title_font_color="#000000")
-    st.plotly_chart(fig_line, use_container_width=True)
+elif page == "Resume Analyzer":
+    st.markdown('<div class="section-title">📄 AI Resume Analyzer</div>', unsafe_allow_html=True)
+    st.info("Paste your resume and a job description to get an ATS compatibility score, keyword gaps, and suggestions.")
 
-    st.markdown('<div class="section-title">📊 Revenue by Category</div>', unsafe_allow_html=True)
-    col_a, col_b = st.columns(2)
-    with col_a:
-        cat_sales = df.groupby("Category")["Total_Amount"].sum().reset_index().sort_values("Total_Amount", ascending=False)
-        fig_bar = px.bar(cat_sales, x="Category", y="Total_Amount", title="Revenue by Category", color="Category",
-                         color_discrete_sequence=px.colors.qualitative.Pastel)
-        fig_bar.update_layout(template="plotly_white", font_color="#000000", title_font_color="#000000")
-        st.plotly_chart(fig_bar, use_container_width=True)
+    col1, col2 = st.columns(2)
+    with col1:
+        resume_file = st.file_uploader("Upload Resume (PDF/TXT/DOCX)", type=["pdf", "txt", "docx", "md"])
+        resume_text = st.text_area("Or paste resume text here", height=250, placeholder="Paste your resume content...")
+        if resume_file:
+            resume_text = extract_text_from_file(resume_file)
+    with col2:
+        jd_file = st.file_uploader("Upload Job Description (PDF/TXT)", type=["pdf", "txt", "docx", "md"])
+        jd_text = st.text_area("Or paste job description here", height=250, placeholder="Paste the job description...")
+        if jd_file:
+            jd_text = extract_text_from_file(jd_file)
 
-    with col_b:
-        st.markdown('<div class="section-title">📦 Order Status Distribution</div>', unsafe_allow_html=True)
-        status_counts = df["Status"].value_counts().reset_index()
-        status_counts.columns = ["Status", "Count"]
-        fig_pie = px.pie(status_counts, names="Status", values="Count", title="Order Status Distribution",
-                         color_discrete_sequence=px.colors.qualitative.Set2)
-        fig_pie.update_layout(template="plotly_white", font_color="#000000", title_font_color="#000000")
-        st.plotly_chart(fig_pie, use_container_width=True)
+    if st.button("🔍 Analyze Resume", use_container_width=True):
+        if not consume_credit():
+            st.error("❌ Out of credits. Upgrade to Premium in the Usage page.")
+        elif not resume_text or not jd_text:
+            st.warning("Please provide both resume and job description.")
+        else:
+            score, missing, matched = calculate_ats_score(resume_text, jd_text)
+            st.session_state.history.append({
+                "Time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "Tool": "Resume Analyzer",
+                "Score": score,
+                "Details": f"Matched {len(matched)} keywords"
+            })
 
-elif page == "Editable Data":
-    st.markdown('<div class="section-title">✏️ Manage & Edit Data</div>', unsafe_allow_html=True)
-    st.info("💡 Double-click any cell to edit. Use the + / - buttons on the table edges to add or delete rows.")
+            st.markdown("### 📈 ATS Score")
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                st.markdown(f'<div class="kpi-card"><div class="kpi-val">{score}/100</div><div class="kpi-lab">ATS Score</div></div>', unsafe_allow_html=True)
+            with k2:
+                st.markdown(f'<div class="kpi-card"><div class="kpi-val">{len(missing)}</div><div class="kpi-lab">Missing Keywords</div></div>', unsafe_allow_html=True)
+            with k3:
+                st.markdown(f'<div class="kpi-card"><div class="kpi-val">{len(matched)}</div><div class="kpi-lab">Matched Keywords</div></div>', unsafe_allow_html=True)
 
-    edited_df = st.data_editor(
-        df,
-        use_container_width=True,
-        num_rows="dynamic",
-        column_config={
-            "Order_ID": st.column_config.TextColumn("Order ID", disabled=True),
-            "Date": st.column_config.DateColumn("Date"),
-            "Category": st.column_config.TextColumn("Category"),
-            "Product": st.column_config.TextColumn("Product"),
-            "Quantity": st.column_config.NumberColumn("Quantity", min_value=0, step=1),
-            "Unit_Price": st.column_config.NumberColumn("Unit Price", format="₹%.2f", min_value=0.0),
-            "Total_Amount": st.column_config.NumberColumn("Total Amount", format="₹%.2f", min_value=0.0),
-            "Payment_Method": st.column_config.TextColumn("Payment Method"),
-            "Status": st.column_config.TextColumn("Status"),
-            "Rating": st.column_config.NumberColumn("Rating", min_value=1, max_value=5, step=1),
-            "Customer_ID": st.column_config.TextColumn("Customer ID"),
-        },
-        hide_index=True,
-    )
+            st.markdown("### ❌ Missing Keywords (Add These)")
+            if missing:
+                st.write(", ".join(missing))
+            else:
+                st.success("✅ No major keyword gaps detected.")
 
-    st.markdown('<div class="section-title">📥 Download Edited Data</div>', unsafe_allow_html=True)
-    csv = edited_df.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "📥 Download Edited Data (CSV)",
-        data=csv,
-        file_name="edited_ecommerce_data.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
+            st.markdown("### ✅ Matched Keywords")
+            if matched:
+                st.write(", ".join(matched))
 
-    d1, d2 = st.columns(2)
-    with d1:
-        st.metric("Rows", len(edited_df))
-    with d2:
-        st.metric("Columns", len(edited_df.columns))
+            st.markdown("### 💡 Suggestions")
+            suggestions = []
+            if score < 50:
+                suggestions.append("Your resume has low keyword overlap with this job description. Tailor it more closely.")
+            if len(resume_text.split()) < 300:
+                suggestions.append("Resume is too short. Add more project details and metrics.")
+            if not re.search(r"[\w\.-]+@[\w\.-]+", resume_text):
+                suggestions.append("Add a professional email address.")
+            if not any(v in resume_text.lower() for v in ["led", "managed", "created", "developed"]):
+                suggestions.append("Use stronger action verbs like Led, Built, Designed, Increased.")
+            if not suggestions:
+                suggestions.append("Great alignment! Consider quantifying achievements with numbers (%, $, time saved).")
+            for s in suggestions:
+                st.write(f"• {s}")
 
-elif page == "Analytics":
-    st.markdown('<div class="section-title">💳 Revenue by Payment Method</div>', unsafe_allow_html=True)
+elif page == "Study Guide Generator":
+    st.markdown('<div class="section-title">📚 Study Guide Generator</div>', unsafe_allow_html=True)
+    st.info("Enter any topic and get a structured study guide with outline, key concepts, and quiz questions.")
 
-    pay = df.groupby("Payment_Method")["Total_Amount"].sum().reset_index().sort_values("Total_Amount", ascending=False)
-    fig_pay = px.bar(pay, x="Payment_Method", y="Total_Amount", title="Revenue by Payment Method",
-                     color_discrete_sequence=["#2563eb"])
-    fig_pay.update_layout(template="plotly_white", font_color="#000000", title_font_color="#000000")
-    st.plotly_chart(fig_pay, use_container_width=True)
+    topic = st.text_input("Topic", placeholder="e.g. Machine Learning, World War II, Organic Chemistry")
+    depth = st.selectbox("Depth", ["Beginner", "Intermediate", "Advanced"])
 
-    st.markdown('<div class="section-title">🏆 Top 10 Products by Revenue</div>', unsafe_allow_html=True)
+    if st.button("🎓 Generate Study Guide", use_container_width=True):
+        if not consume_credit():
+            st.error("❌ Out of credits.")
+        elif not topic:
+            st.warning("Please enter a topic.")
+        else:
+            ai_output = call_llm(f"Create a {depth} level study guide for: {topic}. Include outline, key concepts, and 5 quiz questions with answers.")
 
-    top_prod = (
-        df.groupby("Product")["Total_Amount"]
-        .sum()
-        .reset_index()
-        .sort_values("Total_Amount", ascending=False)
-        .head(10)
-    )
-    fig_top = px.bar(top_prod, x="Total_Amount", y="Product", orientation="h", title="Top 10 Products by Revenue",
-                     color_discrete_sequence=["#10b981"])
-    fig_top.update_layout(template="plotly_white", font_color="#000000", title_font_color="#000000")
-    st.plotly_chart(fig_top, use_container_width=True)
+            if ai_output:
+                st.markdown("### 🤖 AI-Generated Guide")
+                st.write(ai_output)
+            else:
+                st.markdown("### 📋 Generated Study Guide (Offline Mode)")
+                st.write(f"**Topic:** {topic}")
+                st.write(f"**Level:** {depth}")
+                st.markdown("**Suggested Outline:**")
+                st.write("1. Introduction & Core Concepts")
+                st.write("2. Historical Context / Background")
+                st.write("3. Key Theories & Frameworks")
+                st.write("4. Practical Applications")
+                st.write("5. Common Pitfalls & Best Practices")
+                st.write("6. Summary & Next Steps")
+                st.markdown("**Quiz Questions:**")
+                for i in range(1, 6):
+                    st.write(f"Q{i}. Explain one core concept of {topic} in your own words.")
+                    st.write(f"   Answer: ___________________________")
+
+            st.session_state.history.append({
+                "Time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "Tool": "Study Guide",
+                "Score": "-",
+                "Details": topic
+            })
+
+elif page == "Document Q&A (Vector Search)":
+    st.markdown('<div class="section-title">🔍 Document Q&A with Vector Search</div>', unsafe_allow_html=True)
+    st.info("Upload multiple documents. The app builds a TF-IDF vector index and answers questions from your content.")
+
+    files = st.file_uploader("Upload Documents (PDF/TXT/DOCX)", type=["pdf", "txt", "docx", "md"], accept_multiple_files=True)
+
+    if files:
+        docs = []
+        for f in files:
+            txt = extract_text_from_file(f)
+            if txt.strip():
+                docs.append(txt)
+
+        if docs:
+            engine = VectorSearchEngine()
+            engine.fit(docs)
+            st.success(f"✅ Indexed {len(docs)} document(s) using TF-IDF vector search.")
+
+            query = st.text_input("Ask a question about your documents", placeholder="What does the document say about X?")
+            if st.button("🔎 Search", use_container_width=True):
+                if not consume_credit():
+                    st.error("❌ Out of credits.")
+                elif not query:
+                    st.warning("Please enter a question.")
+                else:
+                    results = engine.search(query, top_k=3)
+                    st.markdown("### 📄 Top Relevant Passages")
+                    if results:
+                        for i, (doc, score) in enumerate(results, 1):
+                            st.markdown(f"**Result {i}** (Relevance: {score})")
+                            st.write(doc[:800] + ("..." if len(doc) > 800 else ""))
+                            st.markdown("---")
+                    else:
+                        st.warning("No relevant passages found. Try rephrasing your question.")
+        else:
+            st.warning("No readable text found in uploaded files.")
+
+elif page == "Usage & Rate Limit":
+    st.markdown('<div class="section-title">💳 Usage & Rate Limit</div>', unsafe_allow_html=True)
+    st.info("Free tier: 10 credits per session. Each analysis costs 1 credit. Upgrade to Premium for unlimited access.")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown(f'<div class="kpi-card"><div class="kpi-val">{st.session_state.credits}</div><div class="kpi-lab">Credits Remaining</div></div>', unsafe_allow_html=True)
+    with col2:
+        st.markdown(f'<div class="kpi-card"><div class="kpi-val">{"∞" if st.session_state.premium else 10}</div><div class="kpi-lab">Monthly Limit</div></div>', unsafe_allow_html=True)
+
+    if not st.session_state.premium:
+        if st.button("⬆️ Upgrade to Premium (Simulation)", use_container_width=True):
+            st.session_state.premium = True
+            st.session_state.credits = 999999
+            st.success("💎 Premium activated! Unlimited access unlocked.")
+    else:
+        st.success("💎 You are on Premium plan. Unlimited credits active.")
+
+    st.markdown("### 📜 Usage History")
+    if st.session_state.history:
+        st.dataframe(pd.DataFrame(st.session_state.history), use_container_width=True, hide_index=True)
+    else:
+        st.write("No usage recorded yet.")
 
 # ====================== FOOTER ======================
 st.markdown(
     """
     <div class="footer">
-        E-Commerce Sales Intelligence Platform · Built with Streamlit · Portfolio Project
+        NexusAI — Resume Analyzer & Study Guide · Built with Streamlit & Scikit-Learn · Portfolio Project
     </div>
     """,
     unsafe_allow_html=True,
